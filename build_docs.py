@@ -62,6 +62,71 @@ EXT_TO_LANG = {
 
 SCRIPT_EXTENSIONS = {'.sh', '.bash', '.slurm', '.sbatch', '.pbs'}
 
+SUPERFENCES_OPTIONS = {
+    'title',
+    'linenums',
+    'hl_lines',
+    'linenums_style',
+    'linenostart',
+    'linenos',
+    'linenostep',
+    'linenospecial',
+}
+
+
+def sanitize_markdown_fences(md_text: str) -> str:
+    """
+    Clean unsupported bare attributes (e.g. `id="..."` pasted from editors)
+    on opening fenced code blocks so pymdownx.superfences parses them cleanly,
+    and close any unclosed fence at EOF so appended sections are never corrupted.
+    """
+    lines = md_text.splitlines(keepends=True)
+    result = []
+    in_fence = False
+    fence_char = ''
+    fence_len = 0
+
+    open_re = re.compile(r'^([ \t]*)(`{3,}|~{3,})([^\r\n]*)(\r?\n?)$')
+    attr_re = re.compile(r'\s+([A-Za-z_][\w-]*)\s*=\s*(?:"[^"]*"|\'[^\']*\'|\S+)')
+
+    for line in lines:
+        if not in_fence:
+            m = open_re.match(line)
+            if m:
+                indent, fence, info, newline = m.groups()
+                # Backtick fences cannot contain backticks in their info string (CommonMark)
+                if fence[0] == '`' and '`' in info:
+                    result.append(line)
+                    continue
+                stripped_info = info.strip()
+                if stripped_info and not stripped_info.startswith('{'):
+                    def _keep_valid_attr(match):
+                        key = match.group(1).lower()
+                        return match.group(0) if key in SUPERFENCES_OPTIONS else ''
+
+                    cleaned_info = attr_re.sub(_keep_valid_attr, info).rstrip()
+                    line = f"{indent}{fence}{cleaned_info}{newline}"
+                in_fence = True
+                fence_char = fence[0]
+                fence_len = len(fence)
+                result.append(line)
+            else:
+                result.append(line)
+        else:
+            close_re = re.compile(
+                rf'^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$'
+            )
+            if close_re.match(line):
+                in_fence = False
+            result.append(line)
+
+    if in_fence:
+        if result and not result[-1].endswith('\n'):
+            result.append('\n')
+        result.append(f"{fence_char * fence_len}\n")
+
+    return ''.join(result)
+
 
 def format_size(num_bytes: int) -> str:
     """Format byte size into a human-readable string."""
@@ -321,7 +386,10 @@ def build_docs(output_dir: str = 'public', serve: bool = False, port: int = 8000
         # 1. Root README as index.md (Home)
         root_readme = os.path.join(root_dir, 'README.md')
         if os.path.exists(root_readme):
-            shutil.copy(root_readme, os.path.join(staging_docs, 'index.md'))
+            with open(root_readme, 'r', encoding='utf-8') as fp:
+                root_content = sanitize_markdown_fences(fp.read())
+            with open(os.path.join(staging_docs, 'index.md'), 'w', encoding='utf-8') as fp:
+                fp.write(root_content)
 
         # 2. Add each folder sorted alphabetically
         nav = [{'Home': 'index.md'}]
@@ -334,12 +402,13 @@ def build_docs(output_dir: str = 'public', serve: bool = False, port: int = 8000
                 dest_folder,
                 ignore=shutil.ignore_patterns('.*', '*.swp', '*~', '__pycache__'),
             )
-            # Dynamically append scripts & input files section to staged README.md
+            # Create archive from untouched staged files and render files section
             files_md = render_files_section(folder, dest_folder)
-            if files_md:
-                staged_readme = os.path.join(dest_folder, 'README.md')
-                with open(staged_readme, 'a', encoding='utf-8') as fp:
-                    fp.write(files_md)
+            staged_readme = os.path.join(dest_folder, 'README.md')
+            with open(staged_readme, 'r', encoding='utf-8') as fp:
+                readme_content = sanitize_markdown_fences(fp.read())
+            with open(staged_readme, 'w', encoding='utf-8') as fp:
+                fp.write(readme_content + files_md)
 
             nav.append({folder: f'{folder}/README.md'})
 
